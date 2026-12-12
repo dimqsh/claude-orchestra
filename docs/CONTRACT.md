@@ -242,7 +242,9 @@ executor name and status glyph only; everything else default color.
 `hud/statusline.mjs` (Claude Code `statusLine`, stdin = statusline JSON with `session_id`,
 `transcript_path`, `cwd`, `workspace.project_dir`):
 1. If `<orchestraHome>/config.json` has `chain` (the user's previous statusLine command), run it
-   with the same stdin (timeout 700 ms) and print its non-empty output first.
+   with the same stdin (timeout 700 ms) and print its non-empty output first. On timeout the
+   command's whole process group is killed (outside Windows), so a hung command cannot hold the
+   status line open.
 2. Print the header line always; print the task/agent rows only while a board is unfinished, or
    finished < 10 min ago, or an agent is running. Max 6 rows, then `… N more`.
 3. Width: `process.env.COLUMNS` or 100. Colors on. Must always exit 0 and print something sane
@@ -448,6 +450,12 @@ status [--json]            per task: branch, worktree, ahead/behind, dirty, merg
 Board fields written via the board CLI only (section 14): task `branch`, `worktree`, `merged`;
 board `integration { branch, worktree, base, landedAt }`. Agents never commit on the user's
 branch; commits happen only on `orchestra/*` branches.
+
+Commands are serialized by the lock directory `<git common dir>/orchestra-worktree.lock`, which
+holds `owner.json` (`{ pid, token, startedAt }`). A waiter takes the lock over when its owner
+process is gone, or when it has had no `owner.json` for 60 s; otherwise it gives up after 15 s
+with `another command holds the lock`. So a command killed while holding the lock does not block
+later ones.
 
 ## 14. Task hierarchy and board additions (`scripts/board.mjs`, render, collect)
 

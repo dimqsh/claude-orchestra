@@ -11,9 +11,19 @@ async function chain(command, input) {
   return new Promise(resolve => {
     let output = '', settled = false, child;
     const finish = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(output.trim()); } };
-    const timer = setTimeout(() => { child?.kill('SIGKILL'); finish(); }, 700);
+    // Own process group outside Windows: where /bin/sh forks instead of exec'ing (dash on Debian
+    // and Ubuntu), killing only the shell leaves the command running with our stdout pipe open,
+    // and that pipe would keep this process alive until the command ends.
+    const group = process.platform !== 'win32';
+    const stop = () => {
+      if (!child) return;
+      try { if (group && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); }
+      catch { child.kill('SIGKILL'); }
+      child.stdout?.destroy(); child.stdin?.destroy(); child.unref();
+    };
+    const timer = setTimeout(() => { stop(); finish(); }, 700);
     try {
-      child = spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      child = spawn(command, { shell: true, detached: group, stdio: ['pipe', 'pipe', 'ignore'] });
       child.stdin.on('error', () => {});
       child.stdout.on('data', data => { if (output.length < 65536) output += data.toString(); });
       child.on('error', finish); child.on('close', finish); child.stdin.end(input);
