@@ -255,9 +255,20 @@ test('statusline chain receives identical stdin, header prints, malformed input 
   for (const input of ['broken', 'null', JSON.stringify({ transcript_path: '/missing', cwd: data.cwd })]) {
     const fallback = cli('hud/statusline.mjs', [], input); assert.equal(fallback.status, 0, childDiagnostics(fallback)); assert.match(fallback.stdout, /◆/);
   }
-  await paths.atomicJSON(join(paths.orchestraHome, 'config.json'), { chain: `"${process.execPath}" -e "setTimeout(()=>{},10000)"` });
+  // A hung chained command: under a shell that forks (dash), it is a grandchild of the status line.
+  const hangPath = join(data.cwd, 'hang.cjs'), pidPath = join(data.cwd, 'hang.pid');
+  await writeFile(hangPath, `require('fs').writeFileSync(${JSON.stringify(pidPath)}, String(process.pid)); setTimeout(() => {}, 10000);`);
+  await paths.atomicJSON(join(paths.orchestraHome, 'config.json'), { chain: `"${process.execPath}" "${hangPath}"` });
   const start = performance.now(), timeout = cli('hud/statusline.mjs', [], input);
-  assert.equal(timeout.status, 0, childDiagnostics(timeout)); assert(performance.now() - start < 2500);
+  assert.equal(timeout.status, 0, childDiagnostics(timeout)); assert(performance.now() - start < 2500); assert.match(timeout.stdout, /◆/);
+  if (process.platform !== 'win32') {
+    const hungPid = Number(await readFile(pidPath, 'utf8'));
+    // A killed process whose new parent never reaps it stays a zombie (some container inits); that counts as gone.
+    const zombie = async () => { try { return /^Z /.test((await readFile(`/proc/${hungPid}/stat`, 'utf8')).split(') ').pop()); } catch { return false; } };
+    const alive = async () => { try { process.kill(hungPid, 0); } catch { return false; } return !await zombie(); };
+    for (let i = 0; i < 20 && await alive(); i++) await new Promise(done => setTimeout(done, 50));
+    assert(!await alive(), 'the hung chained command must be killed, not left running');
+  }
   await rm(join(paths.orchestraHome, 'config.json'));
 });
 test('statusline rows obey board lifetime, running agents, six row cap and width', async () => {

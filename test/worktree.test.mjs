@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, realpath, access, rename } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, appendFile, rm, realpath, access, rename, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -115,6 +115,38 @@ test('simultaneous task creation preserves both registry entries', async t => {
   const f = await fixture(t);
   await f.ok('init');
   await Promise.all([f.ok('create', '1'), f.ok('create', '2')]);
+  assert.deepEqual((await f.state()).tasks.map(task => task.id).sort(), ['1', '2']);
+});
+
+test('a lock left by a killed command is taken over, an old ownerless one too, a live owner\'s is kept', async t => {
+  const f = await fixture(t);
+  await f.ok('init');
+  const lock = join(f.cwd, await f.git(['rev-parse', '--git-common-dir']), 'orchestra-worktree.lock');
+  // The pid of a process that has already exited, as after Ctrl-C or an agent tool timeout.
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  await mkdir(lock);
+  await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: deadPid, token: 'dead', startedAt: new Date().toISOString() }));
+  let start = Date.now();
+  await f.ok('create', '1');
+  assert(Date.now() - start < 10000, 'a dead owner\'s lock must not make the command wait for the deadline');
+  await assert.rejects(access(lock), { code: 'ENOENT' });
+
+  // Killed between mkdir and the owner write, or left by an older version that wrote no owner.
+  await mkdir(lock);
+  const old = new Date(Date.now() - 120_000);
+  await utimes(lock, old, old);
+  start = Date.now();
+  await f.ok('create', '2');
+  assert(Date.now() - start < 10000, 'an old ownerless lock must be taken over');
+  await assert.rejects(access(lock), { code: 'ENOENT' });
+
+  await mkdir(lock);
+  await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live', startedAt: new Date().toISOString() }));
+  const blocked = await f.cli('create', '2.1', '--from', '2');
+  assert.equal(blocked.code, 2);
+  assert.match(blocked.stderr, /another command holds the lock/);
+  assert.equal(JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8')).token, 'live');
+  await rm(lock, { recursive: true });
   assert.deepEqual((await f.state()).tasks.map(task => task.id).sort(), ['1', '2']);
 });
 

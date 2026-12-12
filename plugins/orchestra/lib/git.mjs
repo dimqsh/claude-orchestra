@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFile, appendFile, mkdir, rm, mkdtemp, realpath } from 'node:fs/promises';
+import { readFile, appendFile, mkdir, rm, mkdtemp, realpath, stat as fileStat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { atomicJSON, boardPath } from './paths.mjs';
@@ -91,6 +91,42 @@ function sourceFor(state, task) {
 }
 
 // Serialize CLI mutations across agents, including read-modify-write of the local registry.
+function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+}
+
+// A lock with no owner file is either being created right now or was left by a process killed
+// between mkdir and the owner write (or by a version that wrote none). Past this age it is stale.
+const OWNERLESS_STALE_MS = 60_000;
+
+// Removes the lock only if it is still the one judged stale: same directory and same owner file,
+// so a waiter cannot delete a lock another process has just taken over.
+async function removeStaleLock(lock, seen) {
+  try {
+    const [info, owner] = await Promise.all([fileStat(lock), readFile(join(lock, 'owner.json'), 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null; throw error;
+    })]);
+    if (info.ino === seen.ino && info.dev === seen.dev && owner === seen.owner) await rm(lock, { recursive: true, force: true });
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+// Returns the lock's identity and owner text when its owner is gone, otherwise null.
+async function staleLock(lock) {
+  let info, owner = null;
+  try {
+    info = await fileStat(lock);
+    owner = await readFile(join(lock, 'owner.json'), 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (!info) return null;
+  }
+  if (owner === null) return Date.now() - info.mtimeMs > OWNERLESS_STALE_MS ? { ino: info.ino, dev: info.dev, owner } : null;
+  let pid;
+  try { pid = JSON.parse(owner).pid; } catch { return null; }
+  return pidAlive(pid) ? null : { ino: info.ino, dev: info.dev, owner };
+}
+
 async function withLock(common, operation) {
   const lock = join(common, 'orchestra-worktree.lock');
   const deadline = Date.now() + 15000;
@@ -98,12 +134,17 @@ async function withLock(common, operation) {
     try { await mkdir(lock); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      const stale = await staleLock(lock);
+      if (stale) { await removeStaleLock(lock, stale); continue; }
       if (Date.now() > deadline) throw new WorktreeError(`Cannot run command: another command holds the lock ${lock}`);
       await new Promise(done => setTimeout(done, 50));
     }
   }
-  try { return await operation(); }
-  finally { await rm(lock, { recursive: true, force: true }); }
+  try {
+    // A killed command leaves this behind; the next one sees the pid is gone and takes the lock over.
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, token: randomBytes(8).toString('hex'), startedAt: new Date().toISOString() }));
+    return await operation();
+  } finally { await rm(lock, { recursive: true, force: true }); }
 }
 
 export async function runWorktree(command, { cwd = process.cwd(), id, from, into,
